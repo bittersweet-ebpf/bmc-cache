@@ -1,6 +1,6 @@
 # BMC
 
-单核 Vanilla Memcached-SR 与 BMC 对比。本机是 server，client 由 `bench.py` 通过 SSH 拉起。
+单核 Vanilla Memcached-SR、BMC 与 eBPF+kfunc 对比。本机是 server，client 由 `bench.py` 通过 SSH 拉起。
 
 ## 运行方法
 
@@ -13,12 +13,21 @@ cd project/bmc-cache
 ./compile.sh
 ```
 
+`./compile.sh` 会编译 BMC、kfunc 基线（`kfunc/build/kmod/bmc_kfunc.ko`、`kfunc/build/bpf/bmc_kfunc_user`）和 Memcached-SR。kfunc 使用 dnf 安装的 libbpf，以及已经编译好的当前内核。
+
 压测（普通用户运行，不要加 `sudo`）：
 
 ```bash
 cd project/bmc-cache
 python3 bench.py --exp scale --workers 8 --conns 4 --pipeline 4 --duration 10
 python3 bench.py --exp rw --workers 8 --conns 4 --pipeline 4 --duration 10
+```
+
+只测 kfunc：
+
+```bash
+python3 bench.py --exp scale --systems kfunc --workers 8 --conns 4 --pipeline 4 --duration 10
+python3 bench.py --exp rw --systems kfunc --workers 8 --conns 4 --pipeline 4 --duration 10
 ```
 
 - `--exp scale`：单核纯 UDP GET
@@ -36,17 +45,19 @@ Server / client IP 与 SSH 端口来自 `config.yaml`。网卡在 `bench.py` 中
 | :--- | :---: | :---: | :---: |
 | Vanilla (Memcached-SR) | 0.173 | 840.5 | 1215.5 |
 | BMC | 0.586 | 214.6 | 293.2 |
+| eBPF+kfunc BMC | 0.582 | 215.8 | 289.0 |
 
-BMC / Vanilla = **3.39x**
+BMC / Vanilla = **3.39x**  
+kfunc / Vanilla = **3.36x**
 
 ### rw：单核读写比
 
-| GET:SET | Vanilla (MOPS) | BMC (MOPS) | BMC / Vanilla |
-| :---: | :---: | :---: | :---: |
-| 100:0 | 0.173 | 0.570 | 3.30x |
-| 90:10 | 0.174 | 0.547 | 3.14x |
-| 50:50 | 0.180 | 0.336 | 1.87x |
-| 10:90 | 0.172 | 0.188 | 1.09x |
+| GET:SET | Vanilla (MOPS) | BMC (MOPS) | kfunc (MOPS) | BMC / Vanilla | kfunc / Vanilla |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| 100:0 | 0.173 | 0.570 | 0.572 | 3.30x | 3.31x |
+| 90:10 | 0.174 | 0.547 | 0.559 | 3.14x | 3.21x |
+| 50:50 | 0.180 | 0.336 | 0.569 | 1.87x | 3.16x |
+| 10:90 | 0.172 | 0.188 | 0.581 | 1.09x | 3.38x |
 
 ### rw 明细
 
@@ -60,3 +71,7 @@ BMC / Vanilla = **3.39x**
 | BMC | 0.10 | 0.547 | 4920867 | 545418 | 222.8 | 567.6 | 0 |
 | BMC | 0.50 | 0.336 | 1684662 | 1679764 | 340.0 | 814.7 | 1063 |
 | BMC | 0.90 | 0.188 | 189123 | 1689980 | 473.3 | 903.3 | 6731 |
+| eBPF+kfunc BMC | 0.00 | 0.572 | 5723437 | 0 | 220.6 | 291.2 | 0 |
+| eBPF+kfunc BMC | 0.10 | 0.559 | 5033386 | 557853 | 224.8 | 302.2 | 0 |
+| eBPF+kfunc BMC | 0.50 | 0.569 | 2842531 | 2842614 | 221.9 | 293.6 | 0 |
+| eBPF+kfunc BMC | 0.90 | 0.581 | 581971 | 5231381 | 215.5 | 293.4 | 0 |

@@ -1,0 +1,8 @@
+build/
+*.o
+*.ko
+*.mod*
+modules.order
+Module.symvers
+.cache.mk
+.*.cmd

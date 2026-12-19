@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# Build BMC (system libbpf) and Memcached-SR.
+# Build BMC (system libbpf), kfunc baseline, and Memcached-SR.
 # Usage (from project/bmc-cache):
-#   ./compile.sh            # build both
+#   ./compile.sh            # build bmc, kfunc, and memcached
 #   ./compile.sh bmc        # build only BMC
+#   ./compile.sh kfunc      # build only eBPF+kfunc baseline
 #   ./compile.sh memcached  # build only Memcached-SR
 #   ./compile.sh clean
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BMC_DIR="${SCRIPT_DIR}/ebpf"
+KFUNC_DIR="${SCRIPT_DIR}/kfunc"
 MC_DIR="${SCRIPT_DIR}/vanilla/memcached-sr"
 target="${1:-all}"
 
@@ -40,6 +42,22 @@ build_bmc() {
   echo "[compile] Built: ${BMC_DIR}/bmc and ${BMC_DIR}/bmc_kern.o"
 }
 
+build_kfunc() {
+  require_cmd clang
+  require_cmd gcc
+  require_cmd make
+  require_cmd pkg-config
+  require_pkg libbpf
+  if [[ ! -d "/lib/modules/$(uname -r)/build" ]]; then
+    echo "[compile] Missing kernel build dir for $(uname -r)." >&2
+    exit 1
+  fi
+
+  echo "[compile] Building kfunc baseline in ${KFUNC_DIR} with system libbpf ..."
+  make -C "${KFUNC_DIR}" all
+  echo "[compile] Built: ${KFUNC_DIR}/build/kmod/bmc_kfunc.ko and ${KFUNC_DIR}/build/bpf/bmc_kfunc_user"
+}
+
 build_memcached() {
   require_cmd gcc
   require_cmd make
@@ -69,6 +87,8 @@ build_memcached() {
 clean_all() {
   echo "[compile] Cleaning BMC ..."
   make -C "${BMC_DIR}" clean
+  echo "[compile] Cleaning kfunc ..."
+  make -C "${KFUNC_DIR}" clean
   if [[ -f "${MC_DIR}/Makefile" ]]; then
     echo "[compile] Cleaning Memcached-SR ..."
     make -C "${MC_DIR}" clean || true
@@ -78,11 +98,15 @@ clean_all() {
 case "${target}" in
   all)
     build_bmc
+    build_kfunc
     build_memcached
     echo "[compile] All done."
     ;;
   bmc)
     build_bmc
+    ;;
+  kfunc)
+    build_kfunc
     ;;
   memcached|memcached-sr)
     build_memcached
@@ -91,10 +115,10 @@ case "${target}" in
     clean_all
     ;;
   -h|--help|help)
-    sed -n '2,7p' "$0" | sed 's/^# \?//'
+    sed -n '2,8p' "$0" | sed 's/^# \?//'
     ;;
   *)
-    echo "Usage: $0 [all|bmc|memcached|clean]" >&2
+    echo "Usage: $0 [all|bmc|kfunc|memcached|clean]" >&2
     exit 1
     ;;
 esac

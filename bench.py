@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Single-core Vanilla Memcached-SR vs BMC benchmark.
+Single-core Vanilla Memcached-SR vs BMC vs eBPF+kfunc benchmark.
 
 This machine is the server. Client load generation is implemented here and
 run over SSH. Run as a normal user (not sudo); privileged server steps
@@ -39,18 +39,24 @@ MC_PORT = 11211
 MC_THREADS = 1
 MC_MEMORY_MB = 4096
 MC_CONNS = 4096
-SYSTEMS = ("vanilla", "bmc")
+SYSTEMS = ("vanilla", "bmc", "kfunc")
 SYS_LABELS = {
     "vanilla": "Vanilla (Memcached-SR)",
     "bmc": "BMC",
+    "kfunc": "eBPF+kfunc BMC",
 }
 
 MEMCACHED_BIN = os.path.join(SCRIPT_DIR, "vanilla", "memcached-sr", "memcached")
 BMC_BIN = os.path.join(SCRIPT_DIR, "ebpf", "bmc")
+KFUNC_KO = os.path.join(SCRIPT_DIR, "kfunc", "build", "kmod", "bmc_kfunc.ko")
+KFUNC_USER_BIN = os.path.join(SCRIPT_DIR, "kfunc", "build", "bpf", "bmc_kfunc_user")
 STATE_FILE = "/tmp/bmc_server_state.json"
 BMC_PIN_PATH = "/sys/fs/bpf/bmc_tx_filter"
+KFUNC_PIN_PATH = "/sys/fs/bpf/bmc_kfunc_tx"
 BMC_STATS_PATH = "/tmp/bmc_stats.txt"
+KFUNC_STATS_PATH = "/sys/kernel/debug/bmc_kfunc/stats"
 BMC_LOG_PATH = "/tmp/bmc_loader.log"
+KFUNC_LOG_PATH = "/tmp/bmc_kfunc_loader.log"
 MC_LOG_PATH = "/tmp/bmc_memcached.log"
 
 C_BENCH_SRC = r'''
@@ -1038,9 +1044,20 @@ def detach_tc(iface):
     run("tc qdisc del dev %s clsact" % iface, check=False)
 
 
-def attach_tc(iface):
+def attach_tc(iface, pin_path=BMC_PIN_PATH):
     run("tc qdisc replace dev %s clsact" % iface)
-    run("tc filter replace dev %s egress bpf da object-pinned %s" % (iface, BMC_PIN_PATH))
+    run("tc filter replace dev %s egress bpf da object-pinned %s" % (iface, pin_path))
+
+
+def lsmod_has(mod_name):
+    try:
+        with open("/proc/modules") as f:
+            for line in f:
+                if line.split(" ", 1)[0] == mod_name:
+                    return True
+    except OSError:
+        pass
+    return False
 
 
 def bmc_off(state):
@@ -1056,10 +1073,21 @@ def bmc_off(state):
         if pid_alive(bmc_pid):
             os.kill(int(bmc_pid), signal.SIGKILL)
     detach_tc(iface)
-    if os.path.exists(BMC_PIN_PATH):
-        os.unlink(BMC_PIN_PATH)
+    for pin_path in (BMC_PIN_PATH, KFUNC_PIN_PATH):
+        if os.path.exists(pin_path):
+            os.unlink(pin_path)
+    if lsmod_has("bmc_kfunc"):
+        print("[server] Unloading bmc_kfunc.ko ...")
+        for _ in range(20):
+            r = run("rmmod bmc_kfunc", check=False)
+            if r.returncode == 0 or not lsmod_has("bmc_kfunc"):
+                break
+            time.sleep(0.1)
+        if lsmod_has("bmc_kfunc"):
+            raise RuntimeError("Failed to unload bmc_kfunc.ko")
     state["bmc_pid"] = None
     state["bmc_enabled"] = False
+    state["bmc_mode"] = "off"
     save_state(state)
 
 
@@ -1083,9 +1111,10 @@ def bmc_on(state, iface):
         proc.terminate()
         log_f.close()
         raise RuntimeError("Timed out waiting for %s; see %s" % (BMC_PIN_PATH, BMC_LOG_PATH))
-    attach_tc(iface)
+    attach_tc(iface, BMC_PIN_PATH)
     state["bmc_pid"] = proc.pid
     state["bmc_enabled"] = True
+    state["bmc_mode"] = "bmc"
     state["iface"] = iface
     save_state(state)
     time.sleep(0.1)
@@ -1093,6 +1122,49 @@ def bmc_on(state, iface):
         for line in f:
             print("  " + line.rstrip())
     print("[server] BMC is ON (pid=%d)" % proc.pid)
+
+
+def kfunc_on(state, iface):
+    bmc_off(state)
+    if not os.path.exists(KFUNC_KO):
+        raise RuntimeError("bmc_kfunc.ko not found: %s (run ./compile.sh kfunc)" % KFUNC_KO)
+    if not os.path.exists(KFUNC_USER_BIN):
+        raise RuntimeError("bmc_kfunc_user not found: %s (run ./compile.sh kfunc)" % KFUNC_USER_BIN)
+
+    print("[server] Loading %s (port=%d) ..." % (KFUNC_KO, MC_PORT))
+    run("insmod %s port=%d" % (KFUNC_KO, MC_PORT))
+
+    ensure_bpffs()
+    if os.path.exists(KFUNC_PIN_PATH):
+        os.unlink(KFUNC_PIN_PATH)
+
+    ifidx = get_ifindex(iface)
+    print("[server] Loading eBPF+kfunc BMC on %s (ifindex=%d) ..." % (iface, ifidx))
+    log_f = open(KFUNC_LOG_PATH, "w")
+    proc = subprocess.Popen([KFUNC_USER_BIN, str(ifidx)], stdout=log_f, stderr=subprocess.STDOUT)
+    for _ in range(100):
+        if proc.poll() is not None:
+            log_f.close()
+            raise RuntimeError("bmc_kfunc_user exited early:\n%s" % open(KFUNC_LOG_PATH).read())
+        if os.path.exists(KFUNC_PIN_PATH):
+            break
+        time.sleep(0.1)
+    else:
+        proc.terminate()
+        log_f.close()
+        raise RuntimeError("Timed out waiting for %s; see %s" % (KFUNC_PIN_PATH, KFUNC_LOG_PATH))
+
+    attach_tc(iface, KFUNC_PIN_PATH)
+    state["bmc_pid"] = proc.pid
+    state["bmc_enabled"] = True
+    state["bmc_mode"] = "kfunc"
+    state["iface"] = iface
+    save_state(state)
+    time.sleep(0.1)
+    with open(KFUNC_LOG_PATH) as f:
+        for line in f:
+            print("  " + line.rstrip())
+    print("[server] eBPF+kfunc BMC is ON (pid=%d)" % proc.pid)
 
 
 def start_memcached(state, listen, irq_cpu, mc_cpu):
@@ -1153,15 +1225,21 @@ def cmd_start(listen, iface):
 
 def cmd_bmc(action, iface):
     state = load_state()
+    iface = iface or state.get("iface") or SERVER_NIC
     if action == "off":
         bmc_off(state)
         print("[server] BMC is OFF")
+    elif action == "kfunc":
+        kfunc_on(state, iface)
     else:
-        bmc_on(state, iface or state.get("iface") or SERVER_NIC)
+        bmc_on(state, iface)
 
 
 def cmd_stats():
     state = load_state()
+    if lsmod_has("bmc_kfunc") and os.path.exists(KFUNC_STATS_PATH):
+        print(open(KFUNC_STATS_PATH).read().rstrip())
+        return
     bmc_pid = state.get("bmc_pid")
     if bmc_pid and pid_alive(bmc_pid):
         os.kill(int(bmc_pid), signal.SIGUSR1)
@@ -1264,7 +1342,7 @@ def run_client_once(args, set_ratio):
     return json.loads(json_line)
 
 
-def build_plan(exp):
+def build_plan(exp, systems):
     points = []
     if exp == "scale":
         points.append((0.0,))
@@ -1274,7 +1352,7 @@ def build_plan(exp):
     else:
         raise ValueError("unknown experiment %s" % exp)
     plan = []
-    for sys_name in SYSTEMS:
+    for sys_name in systems:
         for (sr,) in points:
             plan.append((sys_name, sr))
     return plan
@@ -1298,31 +1376,37 @@ def format_markdown(records, args):
         lines.append("| System | Throughput (MOPS) | P50 (us) | P99 (us) |")
         lines.append("| :--- | :---: | :---: | :---: |")
         vanilla = by_key.get((0.0, "vanilla"))
-        for sys_name in SYSTEMS:
+        for sys_name in args.systems:
             rec = by_key.get((0.0, sys_name))
             if not rec:
                 continue
             lines.append("| %s | %.3f | %.1f | %.1f |" % (
                 SYS_LABELS[sys_name], rec["rps"] / 1e6, rec["lat_p50_us"], rec["lat_p99_us"]))
-        if vanilla and by_key.get((0.0, "bmc")) and vanilla["rps"] > 0:
-            speedup = by_key[(0.0, "bmc")]["rps"] / vanilla["rps"]
+        if vanilla and vanilla["rps"] > 0:
             lines.append("")
-            lines.append("BMC / Vanilla = **%.2fx**" % speedup)
+            if by_key.get((0.0, "bmc")):
+                lines.append("BMC / Vanilla = **%.2fx**" % (by_key[(0.0, "bmc")]["rps"] / vanilla["rps"]))
+            if by_key.get((0.0, "kfunc")):
+                lines.append("kfunc / Vanilla = **%.2fx**" % (by_key[(0.0, "kfunc")]["rps"] / vanilla["rps"]))
         lines.append("")
     else:
         lines.append("## Read/Write Ratio Sweep (1 core)")
         lines.append("")
-        lines.append("| GET:SET | Vanilla (MOPS) | BMC (MOPS) | BMC / Vanilla |")
-        lines.append("| :---: | :---: | :---: | :---: |")
+        lines.append("| GET:SET | Vanilla (MOPS) | BMC (MOPS) | kfunc (MOPS) | BMC / Vanilla | kfunc / Vanilla |")
+        lines.append("| :---: | :---: | :---: | :---: | :---: | :---: |")
         for sr in (0.0, 0.1, 0.5, 0.9):
             v = by_key.get((sr, "vanilla"))
             b = by_key.get((sr, "bmc"))
+            k = by_key.get((sr, "kfunc"))
             g_pct = int(round((1.0 - sr) * 100))
             s_pct = int(round(sr * 100))
             v_s = "%.3f" % (v["rps"] / 1e6) if v else "-"
             b_s = "%.3f" % (b["rps"] / 1e6) if b else "-"
-            ratio = "%.2fx" % (b["rps"] / v["rps"]) if v and b and v["rps"] > 0 else "-"
-            lines.append("| %d:%d | %s | %s | %s |" % (g_pct, s_pct, v_s, b_s, ratio))
+            k_s = "%.3f" % (k["rps"] / 1e6) if k else "-"
+            b_ratio = "%.2fx" % (b["rps"] / v["rps"]) if v and b and v["rps"] > 0 else "-"
+            k_ratio = "%.2fx" % (k["rps"] / v["rps"]) if v and k and v["rps"] > 0 else "-"
+            lines.append("| %d:%d | %s | %s | %s | %s | %s |" % (
+                g_pct, s_pct, v_s, b_s, k_s, b_ratio, k_ratio))
         lines.append("")
 
     lines.append("## Detailed Metrics")
@@ -1379,8 +1463,14 @@ def main():
     p.add_argument("--val-size", type=int, default=32)
     p.add_argument("--dist", choices=["zipf", "uniform"], default="zipf")
     p.add_argument("--timeout-ms", type=int, default=50)
+    p.add_argument("--systems", default="vanilla,bmc,kfunc",
+                   help="Comma-separated systems: vanilla,bmc,kfunc")
     p.add_argument("--no-stop", action="store_true")
     args = p.parse_args()
+    args.systems = [s.strip() for s in args.systems.split(",") if s.strip()]
+    for s in args.systems:
+        if s not in SYSTEMS:
+            raise SystemExit("unknown system '%s' (expected vanilla,bmc,kfunc)" % s)
 
     if not args.server or not args.client:
         raise SystemExit("server/client IP missing; set config.yaml or pass --server/--client")
@@ -1388,7 +1478,7 @@ def main():
     if os.geteuid() == 0:
         print("[bench] Note: running as root; SSH to client may need --client-user.")
 
-    plan = build_plan(args.exp)
+    plan = build_plan(args.exp, args.systems)
     print("[bench] exp=%s server=%s:%d nic=%s client=%s nic=%s runs=%d" % (
         args.exp, args.server, MC_PORT, SERVER_NIC, args.client, CLIENT_NIC, len(plan)))
 
@@ -1400,12 +1490,17 @@ def main():
         started = True
         cur_sys = "vanilla"
         for idx, (sys_name, set_ratio) in enumerate(plan, 1):
-            if sys_name != cur_sys or sys_name == "bmc":
-                sudo_ctl(["bmc", "on" if sys_name == "bmc" else "off", "--iface", SERVER_NIC])
+            if sys_name != cur_sys or sys_name in ("bmc", "kfunc"):
+                if sys_name == "vanilla":
+                    sudo_ctl(["bmc", "off", "--iface", SERVER_NIC])
+                elif sys_name == "kfunc":
+                    sudo_ctl(["bmc", "kfunc", "--iface", SERVER_NIC])
+                else:
+                    sudo_ctl(["bmc", "on", "--iface", SERVER_NIC])
                 cur_sys = sys_name
                 time.sleep(0.3)
             res = run_client_once(args, set_ratio)
-            stats = sudo_ctl(["stats"]) if sys_name == "bmc" else ""
+            stats = sudo_ctl(["stats"]) if sys_name in ("bmc", "kfunc") else ""
             rec = {
                 "system": sys_name,
                 "set_ratio": set_ratio,
