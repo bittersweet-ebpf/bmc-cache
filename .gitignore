@@ -1,2 +1,4 @@
 __pycache__
 kfunc/build/
+aegean-udp/build/
+aegean-tcp/build/

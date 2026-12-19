@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Build BMC (system libbpf), kfunc baseline, and Memcached-SR.
+# Build BMC (system libbpf), kfunc baseline, aegean plugins, and Memcached-SR.
 # Usage (from project/bmc-cache):
-#   ./compile.sh            # build bmc, kfunc, and memcached
+#   ./compile.sh            # build bmc, kfunc, aegean, and memcached
 #   ./compile.sh bmc        # build only BMC
 #   ./compile.sh kfunc      # build only eBPF+kfunc baseline
+#   ./compile.sh aegean     # build only aegean-udp and aegean-tcp
 #   ./compile.sh memcached  # build only Memcached-SR
 #   ./compile.sh clean
 set -euo pipefail
@@ -11,6 +12,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BMC_DIR="${SCRIPT_DIR}/ebpf"
 KFUNC_DIR="${SCRIPT_DIR}/kfunc"
+AEGEAN_UDP_DIR="${SCRIPT_DIR}/aegean-udp"
+AEGEAN_TCP_DIR="${SCRIPT_DIR}/aegean-tcp"
 MC_DIR="${SCRIPT_DIR}/vanilla/memcached-sr"
 target="${1:-all}"
 
@@ -58,6 +61,25 @@ build_kfunc() {
   echo "[compile] Built: ${KFUNC_DIR}/build/kmod/bmc_kfunc.ko and ${KFUNC_DIR}/build/bpf/bmc_kfunc_user"
 }
 
+build_aegean() {
+  require_cmd gcc
+  require_cmd make
+  if [[ ! -d "/lib/modules/$(uname -r)/build" ]]; then
+    echo "[compile] Missing kernel build dir for $(uname -r)." >&2
+    exit 1
+  fi
+
+  echo "[compile] Building aegean UDP plugin in ${AEGEAN_UDP_DIR} ..."
+  make -C "${AEGEAN_UDP_DIR}" all
+  echo "[compile] Built: ${AEGEAN_UDP_DIR}/build/ext_bmc.ko"
+
+  if [[ -f "${AEGEAN_TCP_DIR}/Makefile" ]]; then
+    echo "[compile] Building aegean TCP plugin in ${AEGEAN_TCP_DIR} ..."
+    make -C "${AEGEAN_TCP_DIR}" all
+    echo "[compile] Built: ${AEGEAN_TCP_DIR}/build/ext_bmc_tcp.ko"
+  fi
+}
+
 build_memcached() {
   require_cmd gcc
   require_cmd make
@@ -89,6 +111,11 @@ clean_all() {
   make -C "${BMC_DIR}" clean
   echo "[compile] Cleaning kfunc ..."
   make -C "${KFUNC_DIR}" clean
+  echo "[compile] Cleaning aegean plugins ..."
+  make -C "${AEGEAN_UDP_DIR}" clean
+  if [[ -f "${AEGEAN_TCP_DIR}/Makefile" ]]; then
+    make -C "${AEGEAN_TCP_DIR}" clean
+  fi
   if [[ -f "${MC_DIR}/Makefile" ]]; then
     echo "[compile] Cleaning Memcached-SR ..."
     make -C "${MC_DIR}" clean || true
@@ -99,6 +126,7 @@ case "${target}" in
   all)
     build_bmc
     build_kfunc
+    build_aegean
     build_memcached
     echo "[compile] All done."
     ;;
@@ -108,6 +136,9 @@ case "${target}" in
   kfunc)
     build_kfunc
     ;;
+  aegean|aegean-udp|aegean-tcp)
+    build_aegean
+    ;;
   memcached|memcached-sr)
     build_memcached
     ;;
@@ -115,10 +146,10 @@ case "${target}" in
     clean_all
     ;;
   -h|--help|help)
-    sed -n '2,8p' "$0" | sed 's/^# \?//'
+    sed -n '2,9p' "$0" | sed 's/^# \?//'
     ;;
   *)
-    echo "Usage: $0 [all|bmc|kfunc|memcached|clean]" >&2
+    echo "Usage: $0 [all|bmc|kfunc|aegean|memcached|clean]" >&2
     exit 1
     ;;
 esac

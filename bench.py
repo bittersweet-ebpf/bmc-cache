@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Single-core Vanilla Memcached-SR vs BMC vs eBPF+kfunc benchmark.
+Single-core Vanilla Memcached-SR vs BMC vs eBPF+kfunc vs Aegean benchmark.
 
 This machine is the server. Client load generation is implemented here and
 run over SSH. Run as a normal user (not sudo); privileged server steps
@@ -8,6 +8,7 @@ self-elevate.
 
   python3 bench.py --exp rw
   python3 bench.py --exp scale
+  python3 bench.py --exp tcp
 """
 from __future__ import print_function
 
@@ -30,6 +31,9 @@ except ImportError:
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
 CONFIG_PATH = os.path.join(ROOT_DIR, "config.yaml")
+PROJECT_CONFIG_PATH = os.path.join(SCRIPT_DIR, "config.yaml")
+RESULTS_DIR = os.path.join(SCRIPT_DIR, "results")
+RESULTS_PATH = os.path.join(RESULTS_DIR, "results.json")
 
 # NICs
 SERVER_NIC = "eth1"
@@ -39,22 +43,36 @@ MC_PORT = 11211
 MC_THREADS = 1
 MC_MEMORY_MB = 4096
 MC_CONNS = 4096
-SYSTEMS = ("vanilla", "bmc", "kfunc")
+SYSTEMS = ("vanilla", "bmc", "kfunc", "aegean", "aegean-tcp")
 SYS_LABELS = {
     "vanilla": "Vanilla (Memcached-SR)",
     "bmc": "BMC",
     "kfunc": "eBPF+kfunc BMC",
+    "aegean": "Aegean-BMC",
+    "aegean-tcp": "Aegean-BMC-TCP",
+}
+SYS_TO_BMC_MODE = {
+    "vanilla": "off",
+    "bmc": "on",
+    "kfunc": "kfunc",
+    "aegean": "aegean",
+    "aegean-tcp": "aegean-tcp",
 }
 
 MEMCACHED_BIN = os.path.join(SCRIPT_DIR, "vanilla", "memcached-sr", "memcached")
 BMC_BIN = os.path.join(SCRIPT_DIR, "ebpf", "bmc")
 KFUNC_KO = os.path.join(SCRIPT_DIR, "kfunc", "build", "kmod", "bmc_kfunc.ko")
 KFUNC_USER_BIN = os.path.join(SCRIPT_DIR, "kfunc", "build", "bpf", "bmc_kfunc_user")
+AEGEAN_KO = os.path.join(ROOT_DIR, "aegean", "build", "core", "aegean.ko")
+AEGEAN_UDP_KO = os.path.join(SCRIPT_DIR, "aegean-udp", "build", "ext_bmc.ko")
+AEGEAN_TCP_KO = os.path.join(SCRIPT_DIR, "aegean-tcp", "build", "ext_bmc_tcp.ko")
 STATE_FILE = "/tmp/bmc_server_state.json"
 BMC_PIN_PATH = "/sys/fs/bpf/bmc_tx_filter"
 KFUNC_PIN_PATH = "/sys/fs/bpf/bmc_kfunc_tx"
 BMC_STATS_PATH = "/tmp/bmc_stats.txt"
 KFUNC_STATS_PATH = "/sys/kernel/debug/bmc_kfunc/stats"
+AEGEAN_UDP_STATS_PATH = "/sys/kernel/debug/aegean_bmc/stats"
+AEGEAN_TCP_STATS_PATH = "/sys/kernel/debug/aegean_bmc_tcp/stats"
 BMC_LOG_PATH = "/tmp/bmc_loader.log"
 KFUNC_LOG_PATH = "/tmp/bmc_kfunc_loader.log"
 MC_LOG_PATH = "/tmp/bmc_memcached.log"
@@ -827,6 +845,113 @@ def load_config():
     return cfg
 
 
+def load_project_config():
+    cfg = {}
+    if yaml is not None and os.path.isfile(PROJECT_CONFIG_PATH):
+        with open(PROJECT_CONFIG_PATH) as f:
+            cfg = yaml.safe_load(f) or {}
+    return cfg
+
+
+def parse_exp_list(spec):
+    experiments = []
+    if spec is None:
+        return experiments
+    if isinstance(spec, (list, tuple)):
+        parts = spec
+    else:
+        parts = str(spec).split(",")
+    for part in parts:
+        name = str(part).strip()
+        if not name:
+            continue
+        if name not in ("rw", "scale", "tcp"):
+            raise SystemExit("unknown experiment '%s' in config.yaml" % name)
+        experiments.append(name)
+    return experiments
+
+
+def apply_bench_config(args, bench_cfg):
+    bench_cfg = bench_cfg or {}
+    if not isinstance(bench_cfg, dict):
+        raise SystemExit("config.yaml bench must be a mapping of parameter names")
+
+    defaults = {
+        "duration": 10.0,
+        "workers": 32,
+        "conns": 16,
+        "pipeline": 16,
+        "warmup": 1.0,
+        "keys": 1000,
+        "val_size": 32,
+        "dist": "zipf",
+        "timeout_ms": 50,
+    }
+    aliases = {"threads": "workers", "val-size": "val_size", "timeout-ms": "timeout_ms"}
+    normalized = {}
+    for key, value in bench_cfg.items():
+        normalized[aliases.get(key, key)] = value
+
+    for key, fallback in defaults.items():
+        if getattr(args, key) is None:
+            setattr(args, key, normalized.get(key, fallback))
+
+    experiments = [args.exp] if args.exp else parse_exp_list(normalized.get("exp"))
+    if not experiments:
+        experiments = ["rw"]
+    if args.systems is None and normalized.get("systems") is not None:
+        args.systems = normalized.get("systems")
+    return experiments
+
+
+def save_results(project_cfg, exp, args, records):
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    payload = {}
+    if os.path.isfile(RESULTS_PATH):
+        try:
+            with open(RESULTS_PATH) as f:
+                payload = json.load(f) or {}
+        except Exception:
+            payload = {}
+    payload["project"] = project_cfg.get("project")
+    payload["venue"] = project_cfg.get("venue")
+    payload["paper"] = project_cfg.get("paper")
+    payload["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    runs = payload.get("runs") or {}
+    slim_records = []
+    for rec in records:
+        slim_records.append({
+            "system": rec["system"],
+            "set_ratio": rec["set_ratio"],
+            "rps": rec["rps"],
+            "requests": rec["requests"],
+            "gets": rec["gets"],
+            "sets": rec["sets"],
+            "errors": rec["errors"],
+            "timeouts": rec["timeouts"],
+            "lat_avg_us": rec["lat_avg_us"],
+            "lat_p50_us": rec["lat_p50_us"],
+            "lat_p95_us": rec["lat_p95_us"],
+            "lat_p99_us": rec["lat_p99_us"],
+            "lat_p999_us": rec["lat_p999_us"],
+        })
+    runs[exp] = {
+        "duration": args.duration,
+        "workers": args.workers,
+        "conns": args.conns,
+        "pipeline": args.pipeline,
+        "keys": args.keys,
+        "val_size": args.val_size,
+        "systems": list(args.systems),
+        "records": slim_records,
+    }
+    payload["runs"] = runs
+    with open(RESULTS_PATH, "w") as f:
+        json.dump(payload, f, indent=2)
+        f.write("\n")
+    print("[bench] wrote %s (%s)" % (RESULTS_PATH, exp))
+
+
 def run(cmd, check=True, capture=True):
     r = subprocess.run(
         cmd,
@@ -1085,10 +1210,50 @@ def bmc_off(state):
             time.sleep(0.1)
         if lsmod_has("bmc_kfunc"):
             raise RuntimeError("Failed to unload bmc_kfunc.ko")
+    aegean_off(clear_cache=True)
     state["bmc_pid"] = None
     state["bmc_enabled"] = False
     state["bmc_mode"] = "off"
     save_state(state)
+
+
+def aegean_off(clear_cache=False, unload_core=False):
+    for mod_name in ("ext_bmc_tcp", "ext_bmc"):
+        if not lsmod_has(mod_name):
+            continue
+        if clear_cache:
+            param = "/sys/module/%s/parameters/clear_on_exit" % mod_name
+            if os.path.exists(param):
+                try:
+                    with open(param, "w") as f:
+                        f.write("1")
+                except OSError:
+                    pass
+        print("[server] Unloading %s.ko ..." % mod_name)
+        run("rmmod %s" % mod_name)
+    if unload_core and lsmod_has("aegean"):
+        print("[server] Unloading aegean.ko ...")
+        run("rmmod aegean")
+
+
+def aegean_on(state, tcp=False):
+    bmc_off(state)
+    ko = AEGEAN_TCP_KO if tcp else AEGEAN_UDP_KO
+    mod = "ext_bmc_tcp" if tcp else "ext_bmc"
+    if not os.path.exists(AEGEAN_KO):
+        raise RuntimeError("aegean.ko not found: %s (run make -C ../../aegean core)" % AEGEAN_KO)
+    if not os.path.exists(ko):
+        raise RuntimeError("%s not found: %s (run ./compile.sh aegean)" % (mod, ko))
+    if not lsmod_has("aegean"):
+        print("[server] Loading %s ..." % AEGEAN_KO)
+        run("insmod %s" % AEGEAN_KO)
+    print("[server] Loading %s (port=%d) ..." % (ko, MC_PORT))
+    run("insmod %s port=%d" % (ko, MC_PORT))
+    state["bmc_pid"] = None
+    state["bmc_enabled"] = True
+    state["bmc_mode"] = "aegean-tcp" if tcp else "aegean"
+    save_state(state)
+    print("[server] %s is ON (port=%d)" % (SYS_LABELS[state["bmc_mode"]], MC_PORT))
 
 
 def bmc_on(state, iface):
@@ -1231,12 +1396,22 @@ def cmd_bmc(action, iface):
         print("[server] BMC is OFF")
     elif action == "kfunc":
         kfunc_on(state, iface)
+    elif action == "aegean":
+        aegean_on(state, tcp=False)
+    elif action == "aegean-tcp":
+        aegean_on(state, tcp=True)
     else:
         bmc_on(state, iface)
 
 
 def cmd_stats():
     state = load_state()
+    if lsmod_has("ext_bmc_tcp") and os.path.exists(AEGEAN_TCP_STATS_PATH):
+        print(open(AEGEAN_TCP_STATS_PATH).read().rstrip())
+        return
+    if lsmod_has("ext_bmc") and os.path.exists(AEGEAN_UDP_STATS_PATH):
+        print(open(AEGEAN_UDP_STATS_PATH).read().rstrip())
+        return
     if lsmod_has("bmc_kfunc") and os.path.exists(KFUNC_STATS_PATH):
         print(open(KFUNC_STATS_PATH).read().rstrip())
         return
@@ -1253,6 +1428,7 @@ def cmd_stats():
 def cmd_stop():
     state = load_state()
     bmc_off(state)
+    aegean_off(clear_cache=False, unload_core=True)
     mc_pid = state.get("mc_pid")
     if mc_pid and pid_alive(mc_pid):
         print("[server] Stopping memcached (pid=%s) ..." % mc_pid)
@@ -1297,7 +1473,7 @@ def run_client_once(args, set_ratio):
     bench_args = [
         "--server", args.server,
         "--port", str(MC_PORT),
-        "--proto", "udp",
+        "--proto", "tcp" if args.exp == "tcp" else "udp",
         "--set-ratio", str(set_ratio),
         "--dist", args.dist,
         "--keys", str(args.keys),
@@ -1344,7 +1520,7 @@ def run_client_once(args, set_ratio):
 
 def build_plan(exp, systems):
     points = []
-    if exp == "scale":
+    if exp == "scale" or exp == "tcp":
         points.append((0.0,))
     elif exp == "rw":
         for sr in (0.0, 0.1, 0.5, 0.9):
@@ -1370,8 +1546,9 @@ def format_markdown(records, args):
     lines.append("")
     by_key = {(round(r["set_ratio"], 4), r["system"]): r for r in records}
 
-    if args.exp == "scale":
-        lines.append("## Single-Core Pure GET")
+    if args.exp in ("scale", "tcp"):
+        title = "Single-Core Pipelined TCP GET" if args.exp == "tcp" else "Single-Core Pure GET"
+        lines.append("## %s" % title)
         lines.append("")
         lines.append("| System | Throughput (MOPS) | P50 (us) | P99 (us) |")
         lines.append("| :--- | :---: | :---: | :---: |")
@@ -1384,29 +1561,27 @@ def format_markdown(records, args):
                 SYS_LABELS[sys_name], rec["rps"] / 1e6, rec["lat_p50_us"], rec["lat_p99_us"]))
         if vanilla and vanilla["rps"] > 0:
             lines.append("")
-            if by_key.get((0.0, "bmc")):
-                lines.append("BMC / Vanilla = **%.2fx**" % (by_key[(0.0, "bmc")]["rps"] / vanilla["rps"]))
-            if by_key.get((0.0, "kfunc")):
-                lines.append("kfunc / Vanilla = **%.2fx**" % (by_key[(0.0, "kfunc")]["rps"] / vanilla["rps"]))
+            for sys_name in args.systems:
+                rec = by_key.get((0.0, sys_name))
+                if sys_name == "vanilla" or not rec:
+                    continue
+                lines.append("%s / Vanilla = **%.2fx**" % (
+                    SYS_LABELS[sys_name], rec["rps"] / vanilla["rps"]))
         lines.append("")
     else:
         lines.append("## Read/Write Ratio Sweep (1 core)")
         lines.append("")
-        lines.append("| GET:SET | Vanilla (MOPS) | BMC (MOPS) | kfunc (MOPS) | BMC / Vanilla | kfunc / Vanilla |")
-        lines.append("| :---: | :---: | :---: | :---: | :---: | :---: |")
+        header = ["GET:SET"] + ["%s (MOPS)" % SYS_LABELS[s] for s in args.systems]
+        lines.append("| " + " | ".join(header) + " |")
+        lines.append("| " + " | ".join([":---:"] * len(header)) + " |")
         for sr in (0.0, 0.1, 0.5, 0.9):
-            v = by_key.get((sr, "vanilla"))
-            b = by_key.get((sr, "bmc"))
-            k = by_key.get((sr, "kfunc"))
             g_pct = int(round((1.0 - sr) * 100))
             s_pct = int(round(sr * 100))
-            v_s = "%.3f" % (v["rps"] / 1e6) if v else "-"
-            b_s = "%.3f" % (b["rps"] / 1e6) if b else "-"
-            k_s = "%.3f" % (k["rps"] / 1e6) if k else "-"
-            b_ratio = "%.2fx" % (b["rps"] / v["rps"]) if v and b and v["rps"] > 0 else "-"
-            k_ratio = "%.2fx" % (k["rps"] / v["rps"]) if v and k and v["rps"] > 0 else "-"
-            lines.append("| %d:%d | %s | %s | %s | %s | %s |" % (
-                g_pct, s_pct, v_s, b_s, k_s, b_ratio, k_ratio))
+            row = ["%d:%d" % (g_pct, s_pct)]
+            for sys_name in args.systems:
+                rec = by_key.get((sr, sys_name))
+                row.append("%.3f" % (rec["rps"] / 1e6) if rec else "-")
+            lines.append("| " + " | ".join(row) + " |")
         lines.append("")
 
     lines.append("## Detailed Metrics")
@@ -1446,31 +1621,30 @@ def main():
         return
 
     cfg = load_config()
+    project_cfg = load_project_config()
     p = argparse.ArgumentParser(description="Vanilla vs BMC single-core benchmark")
-    p.add_argument("--exp", choices=["rw", "scale"], required=True,
-                   help="rw: 1-core SET ratio sweep; scale: 1-core pure GET")
+    p.add_argument("--exp", choices=["rw", "scale", "tcp"], default=None,
+                   help="rw: 1-core SET ratio sweep; scale: 1-core pure UDP GET; tcp: 1-core pipelined TCP GET")
     p.add_argument("--server", default=cfg.get("server_ip"), help="Server IP (default: config.yaml)")
     p.add_argument("--client", default=cfg.get("client_ip"), help="Client IP (default: config.yaml)")
     p.add_argument("--client-port", type=int, default=int(cfg.get("client_port") or 36000))
     p.add_argument("--client-user", default=getpass.getuser())
     p.add_argument("--ssh-key", default=None)
-    p.add_argument("--workers", type=int, default=32)
-    p.add_argument("--conns", type=int, default=16)
-    p.add_argument("--pipeline", type=int, default=16)
-    p.add_argument("--warmup", type=float, default=1.0)
-    p.add_argument("--duration", type=float, default=10.0)
-    p.add_argument("--keys", type=int, default=1000)
-    p.add_argument("--val-size", type=int, default=32)
-    p.add_argument("--dist", choices=["zipf", "uniform"], default="zipf")
-    p.add_argument("--timeout-ms", type=int, default=50)
-    p.add_argument("--systems", default="vanilla,bmc,kfunc",
-                   help="Comma-separated systems: vanilla,bmc,kfunc")
+    p.add_argument("--workers", type=int, default=None)
+    p.add_argument("--conns", type=int, default=None)
+    p.add_argument("--pipeline", type=int, default=None)
+    p.add_argument("--warmup", type=float, default=None)
+    p.add_argument("--duration", type=float, default=None)
+    p.add_argument("--keys", type=int, default=None)
+    p.add_argument("--val-size", type=int, default=None)
+    p.add_argument("--dist", choices=["zipf", "uniform"], default=None)
+    p.add_argument("--timeout-ms", type=int, default=None)
+    p.add_argument("--systems", default=None,
+                   help="Comma-separated systems: vanilla,bmc,kfunc,aegean,aegean-tcp")
     p.add_argument("--no-stop", action="store_true")
     args = p.parse_args()
-    args.systems = [s.strip() for s in args.systems.split(",") if s.strip()]
-    for s in args.systems:
-        if s not in SYSTEMS:
-            raise SystemExit("unknown system '%s' (expected vanilla,bmc,kfunc)" % s)
+    experiments = apply_bench_config(args, project_cfg.get("bench"))
+    systems_override = args.systems
 
     if not args.server or not args.client:
         raise SystemExit("server/client IP missing; set config.yaml or pass --server/--client")
@@ -1478,60 +1652,69 @@ def main():
     if os.geteuid() == 0:
         print("[bench] Note: running as root; SSH to client may need --client-user.")
 
-    plan = build_plan(args.exp, args.systems)
-    print("[bench] exp=%s server=%s:%d nic=%s client=%s nic=%s runs=%d" % (
-        args.exp, args.server, MC_PORT, SERVER_NIC, args.client, CLIENT_NIC, len(plan)))
+    for exp in experiments:
+        args.exp = exp
+        if systems_override:
+            args.systems = systems_override
+        else:
+            args.systems = "vanilla,aegean-tcp" if exp == "tcp" else "vanilla,bmc,kfunc,aegean"
+        if isinstance(args.systems, str):
+            args.systems = [s.strip() for s in args.systems.split(",") if s.strip()]
+        for s in args.systems:
+            if s not in SYSTEMS:
+                raise SystemExit("unknown system '%s' (expected %s)" % (s, ",".join(SYSTEMS)))
 
-    records = []
-    started = False
-    cur_sys = None
-    try:
-        sudo_ctl(["start", "--listen", args.server, "--iface", SERVER_NIC])
-        started = True
-        cur_sys = "vanilla"
-        for idx, (sys_name, set_ratio) in enumerate(plan, 1):
-            if sys_name != cur_sys or sys_name in ("bmc", "kfunc"):
-                if sys_name == "vanilla":
-                    sudo_ctl(["bmc", "off", "--iface", SERVER_NIC])
-                elif sys_name == "kfunc":
-                    sudo_ctl(["bmc", "kfunc", "--iface", SERVER_NIC])
-                else:
-                    sudo_ctl(["bmc", "on", "--iface", SERVER_NIC])
-                cur_sys = sys_name
-                time.sleep(0.3)
-            res = run_client_once(args, set_ratio)
-            stats = sudo_ctl(["stats"]) if sys_name in ("bmc", "kfunc") else ""
-            rec = {
-                "system": sys_name,
-                "set_ratio": set_ratio,
-                "rps": res["rps"],
-                "requests": res["requests"],
-                "gets": res["gets"],
-                "sets": res["sets"],
-                "errors": res["errors"],
-                "timeouts": res["timeouts"],
-                "lat_avg_us": res["lat_avg_us"],
-                "lat_p50_us": res["lat_p50_us"],
-                "lat_p95_us": res["lat_p95_us"],
-                "lat_p99_us": res["lat_p99_us"],
-                "lat_p999_us": res["lat_p999_us"],
-                "server_stats": stats,
-            }
-            records.append(rec)
-            print("[%d/%d] sys=%-7s set=%.2f -> %.3f MOPS  p50=%.1fus  p99=%.1fus  to=%s" % (
-                idx, len(plan), sys_name, set_ratio, rec["rps"] / 1e6,
-                rec["lat_p50_us"], rec["lat_p99_us"], rec["timeouts"]))
-            sys.stdout.flush()
-    finally:
-        if started and not args.no_stop:
-            print("\n[bench] Stopping server ...")
-            try:
-                sudo_ctl(["stop"])
-            except Exception as e:
-                print("[bench] stop failed: %s" % e)
+        plan = build_plan(args.exp, args.systems)
+        print("[bench] exp=%s server=%s:%d nic=%s client=%s nic=%s runs=%d duration=%.1fs" % (
+            args.exp, args.server, MC_PORT, SERVER_NIC, args.client, CLIENT_NIC, len(plan),
+            args.duration))
 
-    if records:
-        print("\n" + format_markdown(records, args))
+        records = []
+        started = False
+        cur_sys = None
+        try:
+            sudo_ctl(["start", "--listen", args.server, "--iface", SERVER_NIC])
+            started = True
+            cur_sys = "vanilla"
+            for idx, (sys_name, set_ratio) in enumerate(plan, 1):
+                if sys_name != cur_sys or sys_name in ("bmc", "kfunc", "aegean", "aegean-tcp"):
+                    sudo_ctl(["bmc", SYS_TO_BMC_MODE[sys_name], "--iface", SERVER_NIC])
+                    cur_sys = sys_name
+                    time.sleep(0.3)
+                res = run_client_once(args, set_ratio)
+                stats = sudo_ctl(["stats"]) if sys_name in ("bmc", "kfunc", "aegean", "aegean-tcp") else ""
+                rec = {
+                    "system": sys_name,
+                    "set_ratio": set_ratio,
+                    "rps": res["rps"],
+                    "requests": res["requests"],
+                    "gets": res["gets"],
+                    "sets": res["sets"],
+                    "errors": res["errors"],
+                    "timeouts": res["timeouts"],
+                    "lat_avg_us": res["lat_avg_us"],
+                    "lat_p50_us": res["lat_p50_us"],
+                    "lat_p95_us": res["lat_p95_us"],
+                    "lat_p99_us": res["lat_p99_us"],
+                    "lat_p999_us": res["lat_p999_us"],
+                    "server_stats": stats,
+                }
+                records.append(rec)
+                print("[%d/%d] sys=%-7s set=%.2f -> %.3f MOPS  p50=%.1fus  p99=%.1fus  to=%s" % (
+                    idx, len(plan), sys_name, set_ratio, rec["rps"] / 1e6,
+                    rec["lat_p50_us"], rec["lat_p99_us"], rec["timeouts"]))
+                sys.stdout.flush()
+        finally:
+            if started and not args.no_stop:
+                print("\n[bench] Stopping server ...")
+                try:
+                    sudo_ctl(["stop"])
+                except Exception as e:
+                    print("[bench] stop failed: %s" % e)
+
+        if records:
+            save_results(project_cfg, args.exp, args, records)
+            print("\n" + format_markdown(records, args))
 
 
 if __name__ == "__main__":

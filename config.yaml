@@ -1,0 +1,14 @@
+project: BMC-UDP
+venue: NSDI21
+paper: ebpf
+bench:
+  exp: rw,scale
+  duration: 60
+  workers: 8
+  conns: 4
+  pipeline: 4
+  warmup: 1
+  keys: 1000
+  val_size: 32
+  dist: zipf
+  timeout_ms: 50

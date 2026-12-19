@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0
+obj-m := ext_bmc.o
+
+ext_bmc-y := bmc_main.o
+
+AEGEAN_INC ?= $(src)/../../../aegean/include
+ccflags-y := -I$(AEGEAN_INC) -I$(src) -Wall -Wextra -Wno-unused-parameter
