@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Build BMC (system libbpf) and Memcached-SR.
+# Usage (from project/bmc-cache):
+#   ./compile.sh            # build both
+#   ./compile.sh bmc        # build only BMC
+#   ./compile.sh memcached  # build only Memcached-SR
+#   ./compile.sh clean
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BMC_DIR="${SCRIPT_DIR}/ebpf"
+MC_DIR="${SCRIPT_DIR}/vanilla/memcached-sr"
+target="${1:-all}"
+
+require_cmd() {
+  local cmd="$1"
+  if ! command -v "${cmd}" >/dev/null 2>&1; then
+    echo "[compile] Missing '${cmd}'. Run 'sudo ../../scripts/setup.sh' first." >&2
+    exit 1
+  fi
+}
+
+require_pkg() {
+  local pkg="$1"
+  if ! pkg-config --exists "${pkg}" 2>/dev/null; then
+    echo "[compile] Missing pkg-config package '${pkg}'. Run 'sudo ../../scripts/setup.sh' first." >&2
+    exit 1
+  fi
+}
+
+build_bmc() {
+  require_cmd clang
+  require_cmd gcc
+  require_cmd make
+  require_cmd pkg-config
+  require_pkg libbpf
+
+  echo "[compile] Building BMC in ${BMC_DIR} with system libbpf ..."
+  make -C "${BMC_DIR}" all
+  echo "[compile] Built: ${BMC_DIR}/bmc and ${BMC_DIR}/bmc_kern.o"
+}
+
+build_memcached() {
+  require_cmd gcc
+  require_cmd make
+  require_cmd automake
+  require_cmd autoconf
+  require_cmd perl
+  require_cmd pkg-config
+  require_pkg libevent
+
+  echo "[compile] Building Memcached-SR in ${MC_DIR} ..."
+  (
+    cd "${MC_DIR}"
+    if [[ ! -x ./configure ]]; then
+      ./autogen.sh
+    fi
+    # GCC 10+ defaults to -fno-common; memcached-sr still uses tentative globals.
+    mc_cflags="${CFLAGS:--O2 -fcommon -DREUSEPORT_OPT=1 -Wno-deprecated-declarations -Wno-error}"
+    if [[ ! -f Makefile ]] || ! grep -q -- '-fcommon' Makefile; then
+      CFLAGS="${mc_cflags}" ./configure
+      make clean >/dev/null || true
+    fi
+    make -j"$(nproc)" memcached
+  )
+  echo "[compile] Built: ${MC_DIR}/memcached"
+}
+
+clean_all() {
+  echo "[compile] Cleaning BMC ..."
+  make -C "${BMC_DIR}" clean
+  if [[ -f "${MC_DIR}/Makefile" ]]; then
+    echo "[compile] Cleaning Memcached-SR ..."
+    make -C "${MC_DIR}" clean || true
+  fi
+}
+
+case "${target}" in
+  all)
+    build_bmc
+    build_memcached
+    echo "[compile] All done."
+    ;;
+  bmc)
+    build_bmc
+    ;;
+  memcached|memcached-sr)
+    build_memcached
+    ;;
+  clean)
+    clean_all
+    ;;
+  -h|--help|help)
+    sed -n '2,7p' "$0" | sed 's/^# \?//'
+    ;;
+  *)
+    echo "Usage: $0 [all|bmc|memcached|clean]" >&2
+    exit 1
+    ;;
+esac
