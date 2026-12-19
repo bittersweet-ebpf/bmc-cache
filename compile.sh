@@ -4,7 +4,7 @@
 #   ./compile.sh            # build bmc, kfunc, aegean, and memcached
 #   ./compile.sh bmc        # build only BMC
 #   ./compile.sh kfunc      # build only eBPF+kfunc baseline
-#   ./compile.sh aegean     # build only aegean-udp and aegean-tcp
+#   ./compile.sh aegean     # build only aegean-udp
 #   ./compile.sh memcached  # build only Memcached-SR
 #   ./compile.sh clean
 set -euo pipefail
@@ -13,7 +13,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BMC_DIR="${SCRIPT_DIR}/ebpf"
 KFUNC_DIR="${SCRIPT_DIR}/kfunc"
 AEGEAN_UDP_DIR="${SCRIPT_DIR}/aegean-udp"
-AEGEAN_TCP_DIR="${SCRIPT_DIR}/aegean-tcp"
 MC_DIR="${SCRIPT_DIR}/vanilla/memcached-sr"
 target="${1:-all}"
 
@@ -72,12 +71,6 @@ build_aegean() {
   echo "[compile] Building aegean UDP plugin in ${AEGEAN_UDP_DIR} ..."
   make -C "${AEGEAN_UDP_DIR}" all
   echo "[compile] Built: ${AEGEAN_UDP_DIR}/build/ext_bmc.ko"
-
-  if [[ -f "${AEGEAN_TCP_DIR}/Makefile" ]]; then
-    echo "[compile] Building aegean TCP plugin in ${AEGEAN_TCP_DIR} ..."
-    make -C "${AEGEAN_TCP_DIR}" all
-    echo "[compile] Built: ${AEGEAN_TCP_DIR}/build/ext_bmc_tcp.ko"
-  fi
 }
 
 build_memcached() {
@@ -113,9 +106,6 @@ clean_all() {
   make -C "${KFUNC_DIR}" clean
   echo "[compile] Cleaning aegean plugins ..."
   make -C "${AEGEAN_UDP_DIR}" clean
-  if [[ -f "${AEGEAN_TCP_DIR}/Makefile" ]]; then
-    make -C "${AEGEAN_TCP_DIR}" clean
-  fi
   if [[ -f "${MC_DIR}/Makefile" ]]; then
     echo "[compile] Cleaning Memcached-SR ..."
     make -C "${MC_DIR}" clean || true
@@ -136,7 +126,7 @@ case "${target}" in
   kfunc)
     build_kfunc
     ;;
-  aegean|aegean-udp|aegean-tcp)
+  aegean|aegean-udp)
     build_aegean
     ;;
   memcached|memcached-sr)

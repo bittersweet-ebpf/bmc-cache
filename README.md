@@ -13,7 +13,7 @@ cd project/bmc-cache
 ./compile.sh
 ```
 
-`./compile.sh` 会编译 BMC、kfunc 基线（`kfunc/build/kmod/bmc_kfunc.ko`、`kfunc/build/bpf/bmc_kfunc_user`）、Aegean 插件（`aegean-udp/build/ext_bmc.ko`、`aegean-tcp/build/ext_bmc_tcp.ko`）和 Memcached-SR。kfunc 使用 dnf 安装的 libbpf，以及已经编译好的当前内核。Aegean 插件依赖 `../../aegean/build/core/Module.symvers`。
+`./compile.sh` 会编译 BMC、kfunc 基线（`kfunc/build/kmod/bmc_kfunc.ko`、`kfunc/build/bpf/bmc_kfunc_user`）、Aegean UDP 插件（`aegean-udp/build/ext_bmc.ko`）和 Memcached-SR。kfunc 使用 dnf 安装的 libbpf，以及已经编译好的当前内核。Aegean 插件依赖 `../../aegean/build/core/Module.symvers`。TCP 对比在 `project/bmc-cache-tcp`。
 
 压测（普通用户运行，不要加 `sudo`）：
 
@@ -22,7 +22,6 @@ cd project/bmc-cache
 python3 bench.py
 python3 bench.py --exp scale --workers 8 --conns 4 --pipeline 4 --duration 10
 python3 bench.py --exp rw --workers 8 --conns 4 --pipeline 4 --duration 10
-python3 bench.py --exp tcp --workers 8 --conns 4 --pipeline 16 --duration 10
 ```
 
 不带参数时，按本目录 `config.yaml` 的 `bench` 字段执行。当前配置会依次跑 `rw` 和 `scale`，`duration=60`、`workers=8`、`conns=4`、`pipeline=4`。命令行参数可覆盖同名配置。最新结果覆盖写入 `results/results.json`。
@@ -32,13 +31,11 @@ python3 bench.py --exp tcp --workers 8 --conns 4 --pipeline 16 --duration 10
 ```bash
 python3 bench.py --exp scale --systems kfunc --workers 8 --conns 4 --pipeline 4 --duration 10
 python3 bench.py --exp rw --systems aegean --workers 8 --conns 4 --pipeline 4 --duration 10
-python3 bench.py --exp tcp --systems vanilla,aegean-tcp --workers 8 --conns 4 --pipeline 16 --duration 10
 ```
 
 - `--exp scale`：单核纯 UDP GET
 - `--exp rw`：单核读写比 100:0 / 90:10 / 50:50 / 10:90
-- `--exp tcp`：单核 Pipelined TCP GET
-- `--systems`：`vanilla,bmc,kfunc,aegean,aegean-tcp`；`scale`/`rw` 默认前四项，`tcp` 默认 `vanilla,aegean-tcp`
+- `--systems`：`vanilla,bmc,kfunc,aegean`
 - 网站数据：`python3 ../../website/compile.py` 读取各项目的 `config.yaml` 与 `results/results.json`
 
 Server / client IP 与 SSH 端口来自 `config.yaml`。网卡在 `bench.py` 中固定为 server `eth1`、client `eth1`。Memcached 监听 `11211`，单核运行。
