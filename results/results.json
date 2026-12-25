@@ -2,7 +2,7 @@
   "project": "BMC-UDP",
   "venue": "NSDI21",
   "paper": "ebpf",
-  "updated_at": "2026-12-25T12:43:23",
+  "updated_at": "2026-12-25T17:19:00",
   "runs": {
     "rw": {
       "duration": 10.0,
@@ -145,42 +145,75 @@
       "conns": 4,
       "pipeline": 4,
       "keys": 1000,
-      "val_size": 32,
+      "val_size": 64,
+      "batch_keys": 30,
       "proto": "udp",
       "systems": [
         "vanilla",
-        "kflex"
+        "bmc",
+        "kfunc",
+        "aegean"
       ],
       "records": [
         {
           "system": "vanilla",
           "set_ratio": 0.0,
-          "rps": 184321.1,
-          "requests": 1843211,
-          "gets": 1843211,
+          "rps": 1359546.0,
+          "requests": 13595460,
+          "gets": 13595460,
           "sets": 0,
           "errors": 0,
-          "timeouts": 0,
-          "lat_avg_us": 694.3,
-          "lat_p50_us": 687.9,
-          "lat_p95_us": 831.2,
-          "lat_p99_us": 1093.7,
-          "lat_p999_us": 1332.7
+          "timeouts": 1573,
+          "lat_avg_us": 2641.7,
+          "lat_p50_us": 2614.0,
+          "lat_p95_us": 2943.8,
+          "lat_p99_us": 3059.5,
+          "lat_p999_us": 3323.6
         },
         {
-          "system": "kflex",
+          "system": "bmc",
           "set_ratio": 0.0,
-          "rps": 638706.7,
-          "requests": 6387067,
-          "gets": 6387067,
+          "rps": 1321746.0,
+          "requests": 13217460,
+          "gets": 13217460,
+          "sets": 0,
+          "errors": 0,
+          "timeouts": 9915,
+          "lat_avg_us": 1724.4,
+          "lat_p50_us": 1724.8,
+          "lat_p95_us": 1849.8,
+          "lat_p99_us": 2137.9,
+          "lat_p999_us": 2498.7
+        },
+        {
+          "system": "kfunc",
+          "set_ratio": 0.0,
+          "rps": 1329732.0,
+          "requests": 13297320,
+          "gets": 13297320,
+          "sets": 0,
+          "errors": 0,
+          "timeouts": 9940,
+          "lat_avg_us": 1715.3,
+          "lat_p50_us": 1714.4,
+          "lat_p95_us": 1831.6,
+          "lat_p99_us": 2091.0,
+          "lat_p999_us": 2441.1
+        },
+        {
+          "system": "aegean",
+          "set_ratio": 0.0,
+          "rps": 5597544.0,
+          "requests": 55975440,
+          "gets": 55975440,
           "sets": 0,
           "errors": 0,
           "timeouts": 0,
-          "lat_avg_us": 200.4,
-          "lat_p50_us": 197.6,
-          "lat_p95_us": 237.2,
-          "lat_p99_us": 276.7,
-          "lat_p999_us": 900.5
+          "lat_avg_us": 685.6,
+          "lat_p50_us": 657.3,
+          "lat_p95_us": 927.2,
+          "lat_p99_us": 1260.8,
+          "lat_p999_us": 1476.6
         }
       ]
     }

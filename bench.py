@@ -67,6 +67,7 @@ KFUNC_KO = os.path.join(SCRIPT_DIR, "kfunc", "build", "kmod", "bmc_kfunc.ko")
 KFUNC_USER_BIN = os.path.join(SCRIPT_DIR, "kfunc", "build", "bpf", "bmc_kfunc_user")
 KFLEX_USER_BIN = os.path.join(SCRIPT_DIR, "kflex", "build", "bmc_arena_user")
 AEGEAN_KO = os.path.join(ROOT_DIR, "aegean", "build", "core", "aegean.ko")
+AEGEAN_NET_KO = os.path.join(ROOT_DIR, "aegean", "build", "core", "aegean_net.ko")
 AEGEAN_UDP_KO = os.path.join(SCRIPT_DIR, "aegean-udp", "build", "ext_bmc.ko")
 AEGEAN_TCP_KO = os.path.join(SCRIPT_DIR, "aegean-tcp", "build", "ext_bmc_tcp.ko")
 STATE_FILE = "/tmp/bmc_server_state.json"
@@ -989,10 +990,16 @@ def apply_bench_config(args, bench_cfg):
         "warmup": 1.0,
         "keys": 1000,
         "val_size": 32,
+        "batch_keys": 1,
         "dist": "zipf",
         "timeout_ms": 50,
     }
-    aliases = {"threads": "workers", "val-size": "val_size", "timeout-ms": "timeout_ms"}
+    aliases = {
+        "threads": "workers",
+        "val-size": "val_size",
+        "batch-keys": "batch_keys",
+        "timeout-ms": "timeout_ms",
+    }
     normalized = {}
     for key, value in bench_cfg.items():
         normalized[aliases.get(key, key)] = value
@@ -1047,6 +1054,7 @@ def save_results(project_cfg, exp, args, records):
         "pipeline": args.pipeline,
         "keys": args.keys,
         "val_size": args.val_size,
+        "batch_keys": args.batch_keys,
         "proto": client_proto(args),
         "systems": list(args.systems),
         "records": slim_records,
@@ -1337,6 +1345,9 @@ def aegean_off(clear_cache=False, unload_core=False):
                     pass
         print("[server] Unloading %s.ko ..." % mod_name)
         run("rmmod %s" % mod_name)
+    if unload_core and lsmod_has("aegean_net"):
+        print("[server] Unloading aegean_net.ko ...")
+        run("rmmod aegean_net")
     if unload_core and lsmod_has("aegean"):
         print("[server] Unloading aegean.ko ...")
         run("rmmod aegean")
@@ -1348,11 +1359,16 @@ def aegean_on(state, tcp=False):
     mod = "ext_bmc_tcp" if tcp else "ext_bmc"
     if not os.path.exists(AEGEAN_KO):
         raise RuntimeError("aegean.ko not found: %s (run make -C ../../aegean core)" % AEGEAN_KO)
+    if not os.path.exists(AEGEAN_NET_KO):
+        raise RuntimeError("aegean_net.ko not found: %s (run make -C ../../aegean core)" % AEGEAN_NET_KO)
     if not os.path.exists(ko):
         raise RuntimeError("%s not found: %s (run ./compile.sh aegean)" % (mod, ko))
     if not lsmod_has("aegean"):
         print("[server] Loading %s ..." % AEGEAN_KO)
         run("insmod %s" % AEGEAN_KO)
+    if not lsmod_has("aegean_net"):
+        print("[server] Loading %s ..." % AEGEAN_NET_KO)
+        run("insmod %s" % AEGEAN_NET_KO)
     print("[server] Loading %s (port=%d) ..." % (ko, MC_PORT))
     run("insmod %s port=%d" % (ko, MC_PORT))
     state["bmc_pid"] = None
@@ -1654,6 +1670,7 @@ def run_client_once(args, set_ratio):
         "--dist", args.dist,
         "--keys", str(args.keys),
         "--val-size", str(args.val_size),
+        "--batch-keys", str(args.batch_keys),
         "--workers", str(args.workers),
         "--conns", str(args.conns),
         "--pipeline", str(args.pipeline),
@@ -1819,6 +1836,8 @@ def main():
     p.add_argument("--duration", type=float, default=None)
     p.add_argument("--keys", type=int, default=None)
     p.add_argument("--val-size", type=int, default=None)
+    p.add_argument("--batch-keys", type=int, default=None,
+                   help="Keys per UDP Multi-GET (1-30; default: 1)")
     p.add_argument("--dist", choices=["zipf", "uniform"], default=None)
     p.add_argument("--timeout-ms", type=int, default=None)
     p.add_argument("--systems", default=None,
