@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Build BMC (system libbpf), kfunc baseline, aegean plugins, and Memcached-SR.
+# Build BMC (system libbpf), kfunc/kflex baselines, aegean plugins, and Memcached-SR.
 # Usage (from project/bmc-cache):
 #   ./compile.sh            # build bmc, kfunc, aegean, and memcached
 #   ./compile.sh bmc        # build only BMC
 #   ./compile.sh kfunc      # build only eBPF+kfunc baseline
+#   ./compile.sh kflex      # build only arena UDP GET/SET baseline
 #   ./compile.sh aegean     # build only aegean-udp
 #   ./compile.sh memcached  # build only Memcached-SR
 #   ./compile.sh clean
@@ -12,6 +13,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BMC_DIR="${SCRIPT_DIR}/ebpf"
 KFUNC_DIR="${SCRIPT_DIR}/kfunc"
+KFLEX_DIR="${SCRIPT_DIR}/kflex"
 AEGEAN_UDP_DIR="${SCRIPT_DIR}/aegean-udp"
 MC_DIR="${SCRIPT_DIR}/vanilla/memcached-sr"
 target="${1:-all}"
@@ -60,6 +62,19 @@ build_kfunc() {
   echo "[compile] Built: ${KFUNC_DIR}/build/kmod/bmc_kfunc.ko and ${KFUNC_DIR}/build/bpf/bmc_kfunc_user"
 }
 
+build_kflex() {
+  require_cmd clang
+  require_cmd gcc
+  require_cmd make
+  require_cmd bpftool
+  require_cmd pkg-config
+  require_pkg libbpf
+
+  echo "[compile] Building arena UDP GET/SET baseline in ${KFLEX_DIR} ..."
+  make -C "${KFLEX_DIR}" all
+  echo "[compile] Built: ${KFLEX_DIR}/build/bmc_arena.bpf.o and ${KFLEX_DIR}/build/bmc_arena_user"
+}
+
 build_aegean() {
   require_cmd gcc
   require_cmd make
@@ -104,6 +119,8 @@ clean_all() {
   make -C "${BMC_DIR}" clean
   echo "[compile] Cleaning kfunc ..."
   make -C "${KFUNC_DIR}" clean
+  echo "[compile] Cleaning kflex ..."
+  make -C "${KFLEX_DIR}" clean
   echo "[compile] Cleaning aegean plugins ..."
   make -C "${AEGEAN_UDP_DIR}" clean
   if [[ -f "${MC_DIR}/Makefile" ]]; then
@@ -116,6 +133,7 @@ case "${target}" in
   all)
     build_bmc
     build_kfunc
+    build_kflex
     build_aegean
     build_memcached
     echo "[compile] All done."
@@ -125,6 +143,9 @@ case "${target}" in
     ;;
   kfunc)
     build_kfunc
+    ;;
+  kflex)
+    build_kflex
     ;;
   aegean|aegean-udp)
     build_aegean
@@ -139,7 +160,7 @@ case "${target}" in
     sed -n '2,9p' "$0" | sed 's/^# \?//'
     ;;
   *)
-    echo "Usage: $0 [all|bmc|kfunc|aegean|memcached|clean]" >&2
+    echo "Usage: $0 [all|bmc|kfunc|kflex|aegean|memcached|clean]" >&2
     exit 1
     ;;
 esac

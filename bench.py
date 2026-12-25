@@ -43,11 +43,12 @@ MC_PORT = 11211
 MC_THREADS = 1
 MC_MEMORY_MB = 4096
 MC_CONNS = 4096
-SYSTEMS = ("vanilla", "bmc", "kfunc", "aegean", "aegean-tcp")
+SYSTEMS = ("vanilla", "bmc", "kfunc", "kflex", "aegean", "aegean-tcp")
 SYS_LABELS = {
     "vanilla": "Vanilla (Memcached-SR)",
     "bmc": "BMC",
     "kfunc": "eBPF+kfunc BMC",
+    "kflex": "eBPF+arena KFlex",
     "aegean": "Aegean-BMC",
     "aegean-tcp": "Aegean-BMC-TCP",
 }
@@ -55,6 +56,7 @@ SYS_TO_BMC_MODE = {
     "vanilla": "off",
     "bmc": "on",
     "kfunc": "kfunc",
+    "kflex": "kflex",
     "aegean": "aegean",
     "aegean-tcp": "aegean-tcp",
 }
@@ -63,18 +65,21 @@ MEMCACHED_BIN = os.path.join(SCRIPT_DIR, "vanilla", "memcached-sr", "memcached")
 BMC_BIN = os.path.join(SCRIPT_DIR, "ebpf", "bmc")
 KFUNC_KO = os.path.join(SCRIPT_DIR, "kfunc", "build", "kmod", "bmc_kfunc.ko")
 KFUNC_USER_BIN = os.path.join(SCRIPT_DIR, "kfunc", "build", "bpf", "bmc_kfunc_user")
+KFLEX_USER_BIN = os.path.join(SCRIPT_DIR, "kflex", "build", "bmc_arena_user")
 AEGEAN_KO = os.path.join(ROOT_DIR, "aegean", "build", "core", "aegean.ko")
 AEGEAN_UDP_KO = os.path.join(SCRIPT_DIR, "aegean-udp", "build", "ext_bmc.ko")
 AEGEAN_TCP_KO = os.path.join(SCRIPT_DIR, "aegean-tcp", "build", "ext_bmc_tcp.ko")
 STATE_FILE = "/tmp/bmc_server_state.json"
 BMC_PIN_PATH = "/sys/fs/bpf/bmc_tx_filter"
 KFUNC_PIN_PATH = "/sys/fs/bpf/bmc_kfunc_tx"
+KFLEX_PIN_PATH = "/sys/fs/bpf/bmc_arena_tx"
 BMC_STATS_PATH = "/tmp/bmc_stats.txt"
 KFUNC_STATS_PATH = "/sys/kernel/debug/bmc_kfunc/stats"
 AEGEAN_UDP_STATS_PATH = "/sys/kernel/debug/aegean_bmc/stats"
 AEGEAN_TCP_STATS_PATH = "/sys/kernel/debug/aegean_bmc_tcp/stats"
 BMC_LOG_PATH = "/tmp/bmc_loader.log"
 KFUNC_LOG_PATH = "/tmp/bmc_kfunc_loader.log"
+KFLEX_LOG_PATH = "/tmp/bmc_kflex_loader.log"
 MC_LOG_PATH = "/tmp/bmc_memcached.log"
 
 C_BENCH_SRC = r'''
@@ -279,7 +284,61 @@ static int tcp_consume_responses(int fd, char *rbuf, size_t rcap, size_t *rlen, 
     return 0;
 }
 
+static int preload_keys_udp(const struct cfg *c, const struct sockaddr_in *srv) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        perror("preload udp socket");
+        return -1;
+    }
+    if (connect(fd, (const struct sockaddr *)srv, sizeof(*srv)) < 0) {
+        perror("preload udp connect");
+        close(fd);
+        return -1;
+    }
+    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    char *val = malloc((size_t)c->val_size);
+    memset(val, 'v', (size_t)c->val_size);
+    unsigned char pkt[1450];
+    unsigned char resp[2048];
+
+    for (int i = 0; i < c->num_keys; i++) {
+        char key[KEY_LEN + 1];
+        fmt_key(key, i);
+        key[KEY_LEN] = '\0';
+        pkt[0] = 0; pkt[1] = 1;
+        pkt[2] = 0; pkt[3] = 0;
+        pkt[4] = 0; pkt[5] = 1;
+        pkt[6] = 0; pkt[7] = 0;
+        int hlen = snprintf((char *)(pkt + 8), sizeof(pkt) - 8,
+                            "set %s 0 0 %d\r\n", key, c->val_size);
+        size_t vlen = (size_t)c->val_size;
+        memcpy(pkt + 8 + hlen, val, vlen);
+        pkt[8 + hlen + vlen] = '\r';
+        pkt[8 + hlen + vlen + 1] = '\n';
+        size_t pkt_len = 8 + (size_t)hlen + vlen + 2;
+        if (send(fd, pkt, pkt_len, 0) < 0) {
+            perror("preload udp send");
+            free(val); close(fd);
+            return -1;
+        }
+        ssize_t n = recv(fd, resp, sizeof(resp), 0);
+        if (n < 16 || memcmp(resp + 8, "STORED", 6) != 0) {
+            fprintf(stderr, "Preload UDP SET failed at key %d\n", i);
+            free(val); close(fd);
+            return -1;
+        }
+    }
+
+    free(val); close(fd);
+    return 0;
+}
+
 static int preload_keys(const struct cfg *c, const struct sockaddr_in *srv) {
+    if (c->proto == PROTO_UDP)
+        return preload_keys_udp(c, srv);
+
     int fd = connect_tcp(srv, 0);
     if (fd < 0) {
         perror("preload connect");
@@ -418,6 +477,75 @@ static void record_lat(struct thread_res *r, uint64_t dt_ns, uint64_t stride) {
         r->lats_ns[r->lat_cnt++] = (dt_ns > UINT32_MAX) ? UINT32_MAX : (uint32_t)dt_ns;
 }
 
+/* One blocking TCP SET, matching ../eBPF mixed client: UDP GET + TCP SET. */
+static void mixed_tcp_set(int *tcp_fd, const struct sockaddr_in *srv,
+                          const struct cfg *c, const double *cdf, uint64_t *rng,
+                          char *tcp_wbuf, char *tcp_val, char *tcp_rbuf,
+                          size_t *tcp_rlen, struct worker_arg *wa,
+                          int recording, uint64_t stride) {
+    int kidx = pick_key(rng, c, cdf);
+    char key[KEY_LEN + 1];
+    fmt_key(key, kidx);
+    key[KEY_LEN] = '\0';
+    size_t wlen = (size_t)snprintf(tcp_wbuf, 96, "set %s 0 0 %d\r\n", key, c->val_size);
+    memcpy(tcp_wbuf + wlen, tcp_val, (size_t)c->val_size);
+    wlen += (size_t)c->val_size;
+    tcp_wbuf[wlen++] = '\r';
+    tcp_wbuf[wlen++] = '\n';
+    uint64_t st0 = now_ns();
+    if (*tcp_fd >= 0 &&
+        send_all(*tcp_fd, tcp_wbuf, wlen) == 0 &&
+        tcp_consume_responses(*tcp_fd, tcp_rbuf, 4096, tcp_rlen, 1) == 0) {
+        if (recording) {
+            wa->res.ok++;
+            wa->res.sets++;
+            record_lat(&wa->res, now_ns() - st0, stride);
+        }
+    } else {
+        if (recording) wa->res.errors++;
+        if (*tcp_fd >= 0) close(*tcp_fd);
+        *tcp_fd = connect_tcp(srv, 0);
+        *tcp_rlen = 0;
+    }
+}
+
+/* Fill a UDP slot up to `batch` outstanding GETs. In mixed mode, each logical
+ * request is UDP GET or TCP SET with probability `set_ratio`, so 90:10 stays
+ * 90% GET / 10% SET. TCP SET completes inline and does not occupy UDP inflight. */
+static void refill_udp_slot(struct udp_slot *s, int batch, const struct cfg *c,
+                            const double *cdf, const char *udp_val, uint64_t *rng,
+                            unsigned char (*tx_bufs)[UDP_TX_BUF_SIZE],
+                            struct iovec *tx_iov, struct mmsghdr *tx_msgs,
+                            int *tcp_fd, const struct sockaddr_in *srv,
+                            char *tcp_wbuf, char *tcp_val, char *tcp_rbuf,
+                            size_t *tcp_rlen, struct worker_arg *wa,
+                            int recording, uint64_t stride, uint64_t t_end) {
+    int mixed = (c->proto == PROTO_MIXED && c->set_ratio > 0.0);
+    while (s->inflight < batch) {
+        if (now_ns() >= t_end) return;
+        int room = batch - s->inflight;
+        int gets = 0;
+        if (!mixed) {
+            udp_send_batch(s, room, c, cdf, udp_val, rng, now_ns(),
+                           tx_bufs, tx_iov, tx_msgs);
+            return;
+        }
+        for (int i = 0; i < room; i++) {
+            if (rand_unit(rng) < c->set_ratio)
+                mixed_tcp_set(tcp_fd, srv, c, cdf, rng, tcp_wbuf, tcp_val,
+                              tcp_rbuf, tcp_rlen, wa, recording, stride);
+            else
+                gets++;
+        }
+        if (gets <= 0)
+            continue;
+        if (udp_send_batch(s, gets, c, cdf, udp_val, rng, now_ns(),
+                           tx_bufs, tx_iov, tx_msgs) <= 0)
+            return;
+        return;
+    }
+}
+
 static void *udp_or_mixed_worker(void *argp) {
     struct worker_arg *wa = argp;
     const struct cfg *c = wa->c;
@@ -481,10 +609,12 @@ static void *udp_or_mixed_worker(void *argp) {
     uint64_t last_sweep = t_start;
     uint64_t stride = 32;
 
-    /* Kick off initial wave across all UDP sockets via sendmmsg */
+    /* Kick off initial wave: UDP GET pipeline, plus TCP SET when proto=mixed */
     for (int i = 0; i < nslots; i++)
-        udp_send_batch(&slots[i], batch, c, wa->cdf, udp_val, &rng, t_start,
-                       tx_bufs, tx_iov, tx_msgs);
+        refill_udp_slot(&slots[i], batch, c, wa->cdf, udp_val, &rng,
+                        tx_bufs, tx_iov, tx_msgs, &tcp_fd, &wa->srv,
+                        tcp_wbuf, tcp_val, tcp_rbuf, &tcp_rlen, wa,
+                        0, stride, t_end);
 
     for (;;) {
         uint64_t tnow = now_ns();
@@ -502,7 +632,6 @@ static void *udp_or_mixed_worker(void *argp) {
                 int n = recvmmsg(s->fd, rx_msgs, UDP_MAX_BATCH, MSG_DONTWAIT, NULL);
                 if (n <= 0) break;
                 uint64_t rnow = now_ns();
-                int sets_to_do = 0;
 
                 for (int k = 0; k < n; k++) {
                     if (rx_msgs[k].msg_len < 8) continue;
@@ -530,39 +659,13 @@ static void *udp_or_mixed_worker(void *argp) {
                                 record_lat(&wa->res, rnow - t0, stride);
                         }
                     }
-                    if (tcp_fd >= 0 && rand_unit(&rng) < c->set_ratio)
-                        sets_to_do++;
-                }
-
-                for (int sc = 0; sc < sets_to_do; sc++) {
-                    int kidx = pick_key(&rng, c, wa->cdf);
-                    char key[KEY_LEN + 1];
-                    fmt_key(key, kidx);
-                    key[KEY_LEN] = '\0';
-                    size_t wlen = (size_t)snprintf(tcp_wbuf, 96, "set %s 0 0 %d\r\n", key, c->val_size);
-                    memcpy(tcp_wbuf + wlen, tcp_val, (size_t)c->val_size);
-                    wlen += (size_t)c->val_size;
-                    tcp_wbuf[wlen++] = '\r';
-                    tcp_wbuf[wlen++] = '\n';
-                    uint64_t st0 = now_ns();
-                    if (send_all(tcp_fd, tcp_wbuf, wlen) == 0 &&
-                        tcp_consume_responses(tcp_fd, tcp_rbuf, 4096, &tcp_rlen, 1) == 0) {
-                        if (recording) {
-                            wa->res.ok++;
-                            wa->res.sets++;
-                            record_lat(&wa->res, now_ns() - st0, stride);
-                        }
-                    } else {
-                        if (recording) wa->res.errors++;
-                        close(tcp_fd);
-                        tcp_fd = connect_tcp(&wa->srv, 0);
-                        tcp_rlen = 0;
-                    }
                 }
 
                 if (s->inflight < batch)
-                    udp_send_batch(s, batch - s->inflight, c, wa->cdf, udp_val,
-                                   &rng, now_ns(), tx_bufs, tx_iov, tx_msgs);
+                    refill_udp_slot(s, batch, c, wa->cdf, udp_val, &rng,
+                                    tx_bufs, tx_iov, tx_msgs, &tcp_fd, &wa->srv,
+                                    tcp_wbuf, tcp_val, tcp_rbuf, &tcp_rlen, wa,
+                                    recording, stride, t_end);
 
                 if (n < UDP_MAX_BATCH) break;
             }
@@ -586,8 +689,10 @@ static void *udp_or_mixed_worker(void *argp) {
                     s->inflight = (s->inflight > expired) ? (s->inflight - expired) : 0;
                 }
                 if (s->inflight < batch)
-                    udp_send_batch(s, batch - s->inflight, c, wa->cdf, udp_val,
-                                   &rng, tnow, tx_bufs, tx_iov, tx_msgs);
+                    refill_udp_slot(s, batch, c, wa->cdf, udp_val, &rng,
+                                    tx_bufs, tx_iov, tx_msgs, &tcp_fd, &wa->srv,
+                                    tcp_wbuf, tcp_val, tcp_rbuf, &tcp_rlen, wa,
+                                    recording, stride, t_end);
             }
         }
     }
@@ -942,6 +1047,7 @@ def save_results(project_cfg, exp, args, records):
         "pipeline": args.pipeline,
         "keys": args.keys,
         "val_size": args.val_size,
+        "proto": client_proto(args),
         "systems": list(args.systems),
         "records": slim_records,
     }
@@ -1198,7 +1304,7 @@ def bmc_off(state):
         if pid_alive(bmc_pid):
             os.kill(int(bmc_pid), signal.SIGKILL)
     detach_tc(iface)
-    for pin_path in (BMC_PIN_PATH, KFUNC_PIN_PATH):
+    for pin_path in (BMC_PIN_PATH, KFUNC_PIN_PATH, KFLEX_PIN_PATH):
         if os.path.exists(pin_path):
             os.unlink(pin_path)
     if lsmod_has("bmc_kfunc"):
@@ -1287,6 +1393,44 @@ def bmc_on(state, iface):
         for line in f:
             print("  " + line.rstrip())
     print("[server] BMC is ON (pid=%d)" % proc.pid)
+
+
+def kflex_on(state, iface):
+    bmc_off(state)
+    if not os.path.exists(KFLEX_USER_BIN):
+        raise RuntimeError("bmc_arena_user not found: %s (run ./compile.sh kflex)" % KFLEX_USER_BIN)
+
+    ensure_bpffs()
+    if os.path.exists(KFLEX_PIN_PATH):
+        os.unlink(KFLEX_PIN_PATH)
+
+    ifidx = get_ifindex(iface)
+    print("[server] Loading eBPF+arena KFlex on %s (ifindex=%d) ..." % (iface, ifidx))
+    log_f = open(KFLEX_LOG_PATH, "w")
+    proc = subprocess.Popen([KFLEX_USER_BIN, str(ifidx)], stdout=log_f, stderr=subprocess.STDOUT)
+    for _ in range(100):
+        if proc.poll() is not None:
+            log_f.close()
+            raise RuntimeError("bmc_arena_user exited early:\n%s" % open(KFLEX_LOG_PATH).read())
+        if os.path.exists(KFLEX_PIN_PATH):
+            break
+        time.sleep(0.1)
+    else:
+        proc.terminate()
+        log_f.close()
+        raise RuntimeError("Timed out waiting for %s; see %s" % (KFLEX_PIN_PATH, KFLEX_LOG_PATH))
+
+    attach_tc(iface, KFLEX_PIN_PATH)
+    state["bmc_pid"] = proc.pid
+    state["bmc_enabled"] = True
+    state["bmc_mode"] = "kflex"
+    state["iface"] = iface
+    save_state(state)
+    time.sleep(0.1)
+    with open(KFLEX_LOG_PATH) as f:
+        for line in f:
+            print("  " + line.rstrip())
+    print("[server] eBPF+arena KFlex is ON (pid=%d)" % proc.pid)
 
 
 def kfunc_on(state, iface):
@@ -1396,6 +1540,8 @@ def cmd_bmc(action, iface):
         print("[server] BMC is OFF")
     elif action == "kfunc":
         kfunc_on(state, iface)
+    elif action == "kflex":
+        kflex_on(state, iface)
     elif action == "aegean":
         aegean_on(state, tcp=False)
     elif action == "aegean-tcp":
@@ -1415,6 +1561,25 @@ def cmd_stats():
     if lsmod_has("bmc_kfunc") and os.path.exists(KFUNC_STATS_PATH):
         print(open(KFUNC_STATS_PATH).read().rstrip())
         return
+    if os.path.exists(KFLEX_PIN_PATH):
+        r = run("bpftool map dump name stats", check=False)
+        if r.returncode == 0 and r.stdout:
+            try:
+                dumped = json.loads(r.stdout)
+            except Exception:
+                print(r.stdout.rstrip())
+                return
+            names = ["get_recv_count", "set_recv_count", "hit_count", "miss_count",
+                     "set_offload_count", "update_count", "invalidation_count"]
+            print("STAT name value")
+            for ent in dumped:
+                idx = int(ent.get("key", 0))
+                total = 0
+                for cpu in ent.get("values") or []:
+                    total += int(cpu.get("value") or 0)
+                label = names[idx] if idx < len(names) else "stat_%d" % idx
+                print("STAT %s %d" % (label, total))
+            return
     bmc_pid = state.get("bmc_pid")
     if bmc_pid and pid_alive(bmc_pid):
         os.kill(int(bmc_pid), signal.SIGUSR1)
@@ -1467,13 +1632,24 @@ def ssh_base(args):
     return cmd
 
 
+def client_proto(args):
+    if getattr(args, "proto", None):
+        return args.proto
+    if args.exp == "tcp":
+        return "tcp"
+    if args.exp == "rw":
+        return "mixed"
+    return "udp"
+
+
 def run_client_once(args, set_ratio):
     src_hash = hashlib.sha256(C_BENCH_SRC.encode()).hexdigest()[:12]
     bin_path = "/tmp/bmc_bench_%s" % src_hash
+    proto = client_proto(args)
     bench_args = [
         "--server", args.server,
         "--port", str(MC_PORT),
-        "--proto", "tcp" if args.exp == "tcp" else "udp",
+        "--proto", proto,
         "--set-ratio", str(set_ratio),
         "--dist", args.dist,
         "--keys", str(args.keys),
@@ -1539,9 +1715,9 @@ def format_markdown(records, args):
     lines.append("# BMC Benchmark Results (`%s`)" % args.exp)
     lines.append("")
     lines.append(
-        "- **Server**: `%s:%d` (`%s`, 1 core) | **Client**: `%s` (`%s`, workers=%d, conns=%d, pipeline=%d, duration=%.1fs)"
+        "- **Server**: `%s:%d` (`%s`, 1 core) | **Client**: `%s` (`%s`, proto=%s, workers=%d, conns=%d, pipeline=%d, duration=%.1fs)"
         % (args.server, MC_PORT, SERVER_NIC, args.client, CLIENT_NIC,
-           args.workers, args.conns, args.pipeline, args.duration)
+           client_proto(args), args.workers, args.conns, args.pipeline, args.duration)
     )
     lines.append("")
     by_key = {(round(r["set_ratio"], 4), r["system"]): r for r in records}
@@ -1569,7 +1745,11 @@ def format_markdown(records, args):
                     SYS_LABELS[sys_name], rec["rps"] / vanilla["rps"]))
         lines.append("")
     else:
-        lines.append("## Read/Write Ratio Sweep (1 core)")
+        proto = client_proto(args)
+        if proto == "udp":
+            lines.append("## Read/Write Ratio Sweep (1 core, pure UDP GET/SET)")
+        else:
+            lines.append("## Read/Write Ratio Sweep (1 core, UDP GET + TCP SET)")
         lines.append("")
         header = ["GET:SET"] + ["%s (MOPS)" % SYS_LABELS[s] for s in args.systems]
         lines.append("| " + " | ".join(header) + " |")
@@ -1624,7 +1804,9 @@ def main():
     project_cfg = load_project_config()
     p = argparse.ArgumentParser(description="Vanilla vs BMC single-core benchmark")
     p.add_argument("--exp", choices=["rw", "scale", "tcp"], default=None,
-                   help="rw: 1-core SET ratio sweep; scale: 1-core pure UDP GET; tcp: 1-core pipelined TCP GET")
+                   help="rw: 1-core SET ratio sweep (UDP GET + TCP SET); scale: 1-core pure UDP GET; tcp: 1-core pipelined TCP GET")
+    p.add_argument("--proto", choices=["udp", "mixed", "tcp"], default=None,
+                   help="Client protocol (default: mixed for rw, tcp for tcp, udp for scale)")
     p.add_argument("--server", default=cfg.get("server_ip"), help="Server IP (default: config.yaml)")
     p.add_argument("--client", default=cfg.get("client_ip"), help="Client IP (default: config.yaml)")
     p.add_argument("--client-port", type=int, default=int(cfg.get("client_port") or 36000))
@@ -1640,7 +1822,7 @@ def main():
     p.add_argument("--dist", choices=["zipf", "uniform"], default=None)
     p.add_argument("--timeout-ms", type=int, default=None)
     p.add_argument("--systems", default=None,
-                   help="Comma-separated systems: vanilla,bmc,kfunc,aegean,aegean-tcp")
+                   help="Comma-separated systems: vanilla,bmc,kfunc,kflex,aegean,aegean-tcp")
     p.add_argument("--no-stop", action="store_true")
     args = p.parse_args()
     experiments = apply_bench_config(args, project_cfg.get("bench"))
@@ -1665,9 +1847,9 @@ def main():
                 raise SystemExit("unknown system '%s' (expected %s)" % (s, ",".join(SYSTEMS)))
 
         plan = build_plan(args.exp, args.systems)
-        print("[bench] exp=%s server=%s:%d nic=%s client=%s nic=%s runs=%d duration=%.1fs" % (
-            args.exp, args.server, MC_PORT, SERVER_NIC, args.client, CLIENT_NIC, len(plan),
-            args.duration))
+        print("[bench] exp=%s proto=%s server=%s:%d nic=%s client=%s nic=%s runs=%d duration=%.1fs" % (
+            args.exp, client_proto(args), args.server, MC_PORT, SERVER_NIC, args.client, CLIENT_NIC,
+            len(plan), args.duration))
 
         records = []
         started = False
@@ -1677,12 +1859,12 @@ def main():
             started = True
             cur_sys = "vanilla"
             for idx, (sys_name, set_ratio) in enumerate(plan, 1):
-                if sys_name != cur_sys or sys_name in ("bmc", "kfunc", "aegean", "aegean-tcp"):
+                if sys_name != cur_sys or sys_name in ("bmc", "kfunc", "kflex", "aegean", "aegean-tcp"):
                     sudo_ctl(["bmc", SYS_TO_BMC_MODE[sys_name], "--iface", SERVER_NIC])
                     cur_sys = sys_name
                     time.sleep(0.3)
                 res = run_client_once(args, set_ratio)
-                stats = sudo_ctl(["stats"]) if sys_name in ("bmc", "kfunc", "aegean", "aegean-tcp") else ""
+                stats = sudo_ctl(["stats"]) if sys_name in ("bmc", "kfunc", "kflex", "aegean", "aegean-tcp") else ""
                 rec = {
                     "system": sys_name,
                     "set_ratio": set_ratio,

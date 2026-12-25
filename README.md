@@ -34,7 +34,7 @@ python3 bench.py --exp rw --systems aegean --workers 8 --conns 4 --pipeline 4 --
 ```
 
 - `--exp scale`：单核纯 UDP GET
-- `--exp rw`：单核读写比 100:0 / 90:10 / 50:50 / 10:90
+- `--exp rw`：单核读写比 100:0 / 90:10 / 50:50 / 10:90；GET 走 UDP，SET 走 TCP（`--proto mixed`）
 - `--systems`：`vanilla,bmc,kfunc,aegean`
 - 网站数据：`python3 ../../website/compile.py` 读取各项目的 `config.yaml` 与 `results/results.json`
 
@@ -42,7 +42,7 @@ Server / client IP 与 SSH 端口来自 `config.yaml`。网卡在 `bench.py` 中
 
 ## 结果
 
-测试条件：server `21.130.209.150:11211`（`eth1`，1 core），client `21.130.209.230`（`eth1`），UDP，Zipf，1000 keys，32B value，workers=8，conns=4，pipeline=4，warmup=1s，duration=10s。
+测试条件：server `21.130.209.150:11211`（`eth1`，1 core），client `21.130.209.230`（`eth1`），`rw` 为 UDP GET + TCP SET，`scale` 为纯 UDP GET，Zipf，1000 keys，32B value，workers=8，conns=4，pipeline=4，warmup=1s，duration=10s。下方表格仍是此前 UDP SET 负载的旧结果，需重跑后更新。
 
 ### scale：单核纯 GET
 
